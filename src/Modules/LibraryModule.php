@@ -24,13 +24,10 @@ class LibraryModule
     {
         $files = array_values($files);
 
-        // The binary content of the files cannot be part of the signed payload,
-        // so we bind each file to the signature through its SHA-256 hash. The
-        // Manager verifies these hashes against the actually uploaded files.
-        $fileHashes = array_map(fn($file) => hash('sha256', $file->get()), $files);
+        // The Manager checks each uploaded file against these signed hashes.
+        $fileHashes = array_map(fn($file) => hash_file('sha256', $file->getRealPath()), $files);
 
-        // Multipart form fields are always transmitted as strings, so we sign
-        // string values to make sure the Manager rebuilds an identical payload.
+        // Multipart fields are strings, so sign strings for the Manager to rebuild the same payload.
         $params = [
             'space_id' => (string) $space_id,
             'file_hashes' => $fileHashes,
@@ -41,14 +38,25 @@ class LibraryModule
             fn($p) => app(RequestSignatureGenerator::class)->signRequestParameters($p),
             function ($signed) use ($files) {
                 $request = self::createApiClient()->asMultipart();
+                $handles = [];
 
-                foreach ($files as $i => $file) {
-                    $request = $request->attach("medias-$i", $file->get(), $file->getClientOriginalName());
+                // Open fresh handles on each attempt: a retry over a consumed stream sends an empty part.
+                try {
+                    foreach ($files as $i => $file) {
+                        $handles[] = $handle = fopen($file->getRealPath(), 'r');
+                        $request = $request->attach("medias-$i", $handle, $file->getClientOriginalName());
+                    }
+
+                    return json_decode(
+                        $request->post('/app-server/medias/upload', $signed)->throw()->body()
+                    );
+                } finally {
+                    foreach ($handles as $handle) {
+                        if (is_resource($handle)) {
+                            fclose($handle);
+                        }
+                    }
                 }
-
-                return json_decode(
-                    $request->post('/app-server/medias/upload', $signed)->throw()->body()
-                );
             }
         );
     }
