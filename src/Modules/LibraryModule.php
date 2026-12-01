@@ -4,7 +4,6 @@ namespace ComeenPlay\SdkPhp\Modules;
 
 use App\Signature\RequestSignatureGenerator;
 use ComeenPlay\SdkPhp\Interfaces\IDisplay;
-use GuzzleHttp\Client;
 use function app;
 use function http_build_query;
 
@@ -23,35 +22,42 @@ class LibraryModule
 
     public static function uploadMedias($space_id, array $files)
     {
-        // TODO find a way to sign multipart requests with uploaded files
-        // TODO refacto to use the HTTP Client (see https://laravel.com/docs/8.x/http-client#multi-part-requests)
+        $files = array_values($files);
 
-        $client = new Client([
-            'base_uri' => config('services.api.url')
-        ]);
+        // The Manager checks each uploaded file against these signed hashes.
+        $fileHashes = array_map(fn($file) => hash_file('sha256', $file->getRealPath()), $files);
 
-        try {
-            $multipart = [
-                [
-                    "name" => "space_id",
-                    "contents" => $space_id
-                ]
-            ];
-            $i = 0;
-            foreach ($files as $file) {
-                $multipart[] = [
-                    'name' => "medias-$i",
-                    'filename' => $file->getClientOriginalName(),
-                    'contents' => $file->get()
-                ];
-                $i++;
+        // Multipart fields are strings, so sign strings for the Manager to rebuild the same payload.
+        $params = [
+            'space_id' => (string) $space_id,
+            'file_hashes' => $fileHashes,
+        ];
+
+        return self::retryWithResign(
+            $params,
+            fn($p) => app(RequestSignatureGenerator::class)->signRequestParameters($p),
+            function ($signed) use ($files) {
+                $request = self::createApiClient()->asMultipart();
+                $handles = [];
+
+                // Open fresh handles on each attempt: a retry over a consumed stream sends an empty part.
+                try {
+                    foreach ($files as $i => $file) {
+                        $handles[] = $handle = fopen($file->getRealPath(), 'r');
+                        $request = $request->attach("medias-$i", $handle, $file->getClientOriginalName());
+                    }
+
+                    return json_decode(
+                        $request->post('/app-server/medias/upload', $signed)->throw()->body()
+                    );
+                } finally {
+                    foreach ($handles as $handle) {
+                        if (is_resource($handle)) {
+                            fclose($handle);
+                        }
+                    }
+                }
             }
-
-            return json_decode($client->post("/app-server/medias/upload", [
-                "multipart" => $multipart
-            ])->getBody()->getContents());
-        } catch (\Exception $e) {
-            return [];
-        }
+        );
     }
 }
